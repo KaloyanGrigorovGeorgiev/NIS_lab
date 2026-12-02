@@ -1,0 +1,61 @@
+#!/usr/sbin/nft -f
+# МИС, Час 9. Защитна стена на gw за POWERGRID
+# Генерирано от postroi-segmenti.sh skelet на 2026-12-02. Попълни местата, отбелязани с >>>.
+# Ред на работа: матрица на потоците -> правило с коментар "изискване N" -> proba разрешено и забранено -> zhurnal.
+# Прилагане: ./postroi-segmenti.sh probvai moi.nft   (връща старото след 60 s без потвърждение)
+
+flush ruleset
+
+define MGMT = "enp0s3"      # интерфейсът, през който управляваш gw (ssh от лаптопа)
+define IF_HQ         = "v-hq"
+define IF_LOVECH     = "v-lovech"
+define IF_VRATSA     = "v-vratsa"
+define IF_INET       = "v-inet"
+define NET_HQ        = 10.130.0.0/24
+define NET_LOVECH    = 10.131.0.0/24
+define NET_VRATSA    = 10.132.0.0/24
+define NET_INET      = 203.0.113.0/24
+
+table inet firma {
+    chain input {
+        # трафик КЪМ самия gw
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        ct state invalid drop
+        iifname "lo" accept
+        iifname $MGMT tcp dport 22 accept comment "управление на gw"
+        # >>> услуги на самия gw от сценария (например NTP на адреса на gw)
+        counter log prefix "[POWERGRID-IN-DROP] "
+    }
+
+    chain forward {
+        # трафик ПРЕЗ gw, между сегментите: тук е сегментацията
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        ct state invalid drop
+   iifname $IF_HQ ip saddr 10.130.0.10 ip daddr { 10.131.0.20, 10.132.0.20 } tcp dport 502 accept comment "изискване 1: само SCADA 10.130.0.10 към подстанциите 502/tcp"
+        iifname { $IF_LOVECH, $IF_VRATSA } ip saddr { 10.131.0.20, 10.132.0.20 } ip daddr 10.130.0.10 tcp dport 502 accept comment "изискване 2: подстанциите телеметрия 502/tcp само към SCADA"
+        iifname { $IF_LOVECH, $IF_VRATSA } oifname { $IF_LOVECH, $IF_VRATSA } ip protocol icmp counter log prefix "[POWERGRID-ICMP-DROP] " drop comment "изискване 5: ICMP забранен между подстанциите"
+        iifname { $IF_LOVECH, $IF_VRATSA } oifname $IF_INET counter log prefix "[POWERGRID-NET-DROP] " drop comment "изискване 4: нулев достъп до интернет от подстанциите"
+        iifname { $IF_LOVECH, $IF_VRATSA } counter log prefix "[POWERGRID-SUB-DROP] " drop comment "изискване 3: друг трафик от подстанциите е забранен"
+        oifname { $IF_LOVECH, $IF_VRATSA } counter log prefix "[POWERGRID-SUB-DROP] " drop comment "изискване 3: друг трафик към подстанциите е забранен"
+
+        counter log prefix "[POWERGRID-DROP] "
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        # >>> DNAT, ако сценарият публикува услуга към интернет (сегмент inet)
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        # >>> masquerade, ако сценарият дава интернет на някой сегмент
+        # пример: oifname $IF_INET ip saddr $NET_HQ masquerade
+    }
+}
